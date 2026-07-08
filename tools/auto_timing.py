@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
 """
-fxpro_auto_timing.py — авто-тайминг B-roll и zoom-cuts per the approved editing canon (see EDITING_CANON.md).
+auto_timing.py — two-layer auto-timing for B-roll and zoom cuts, per the
+editing canon (see EDITING_CANON.md).
 
-Двухслойная модель:
-  СЛОЙ 1 — бироллы: по смыслу на якорных фразах, границы строго на паузах,
-           к зумам НЕ привязаны (canon §1). Показать ревьюеру
-           версию без зумов, ждать ОК.
-  СЛОЙ 2 — зумы: только в свободных от бироллов зонах с запасом >=2с (canon §2.8-9),
-           в спеке зумов в окнах бироллов НЕТ вообще (canon §1), только на паузах,
-           15-20%, прямая склейка, зазор между зумами <2с = брак.
-ВАЖНО: паузы верифицировать по аудио (--media, silencedetect) — граница
-субтитрового события != перцептивная пауза (урок v33, canon).
+Two-layer model:
+  LAYER 1 — B-roll: placed by meaning on anchor phrases, edges strictly on
+            pauses, NOT tied to zooms. Show the reviewer a version with
+            B-roll only, wait for their OK.
+  LAYER 2 — zooms: only in zones free of B-roll with a >=2s clearance
+            (canon), zoom_cuts never exist inside a B-roll window in the
+            spec at all, only on pauses, 15-20% scale, hard cut in/out, a
+            gap between zooms below 2s is a defect.
+IMPORTANT: verify pauses against the AUDIO (--media, silencedetect) — a
+subtitle-event boundary is not a perceptual pause.
 
-Источники пауз (по приоритету):
-  a) --ass subs.ass       — гэпы между Dialogue-событиями (Gemini-транскрипт,
-                            уже есть в пайплайне: subtitles_vn_v22.ass);
-  b) --media file.mp4     — ffmpeg silencedetect по аудио (без транскрипта).
+Pause sources (in priority order):
+  a) --ass subs.ass       — gaps between Dialogue events (already produced
+                            elsewhere in the pipeline);
+  b) --media file.mp4     — ffmpeg silencedetect on the audio track (no
+                            transcript needed).
 
-Использование:
-  python3 fxpro_auto_timing.py --ass subs.ass --media th.mp4 \
+Usage:
+  python3 auto_timing.py --ass subs.ass --media th.mp4 \
       --brolls broll1.mp4 broll2.mp4 --out timing.json
-Выход: JSON-фрагмент спеки {"zoom_cuts": [...], "overlays": [...]} — подставить
-в spec ASSEMBLER'а. Коды: 0 ок, 1 ошибка.
+Output: a JSON fragment of the spec {"zoom_cuts": [...], "overlays": [...]}
+to merge into the assembler's spec. Exit codes: 0 ok, 1 error.
 """
 
 import argparse
@@ -30,15 +33,15 @@ import re
 import subprocess
 import sys
 
-# Параметры правил (дефолты из эталона spot_vietnam_v45, canon)
-ZOOM_SCALE = 1.15          # 15% (не больше 15-20%, canon)
-ZOOM_MIN, ZOOM_MAX = 2.0, 3.5   # длина укрупнения
-GAP_AFTER_ZOOM_MIN = 3.0        # мин. обычный план между зумами; gap <2s = defect (canon 2.6)
-FIRST_ZOOM_NOT_BEFORE = 1.0     # хук не режем в первые секунды
-PAUSE_MIN = 0.25                # что считаем паузой между фразами
-BROLL_MIN_DUR = 3.5             # эталон v45: бироллы 3.71с и 3.94с
-BROLL_TARGET_DUR = 4.0          # цель; конец снапится к паузе
-BROLL_CLEAR = 2.0               # зона отчуждения вокруг биролла для зумов (canon §2.8-9)
+# Rule parameters (defaults from the golden reference spot)
+ZOOM_SCALE = 1.15          # 15% (never more than 15-20%, canon)
+ZOOM_MIN, ZOOM_MAX = 2.0, 3.5   # zoom-in duration
+GAP_AFTER_ZOOM_MIN = 3.0        # min plain shot between zooms; gap <2s = defect (canon)
+FIRST_ZOOM_NOT_BEFORE = 1.0     # never cut into the hook in the first seconds
+PAUSE_MIN = 0.25                # what counts as a pause between phrases
+BROLL_MIN_DUR = 3.5             # reference: B-roll windows around 3.7-3.9s
+BROLL_TARGET_DUR = 4.0          # target; the end snaps to the nearest pause
+BROLL_CLEAR = 2.0               # clearance zone around B-roll where zooms can't live (canon)
 
 
 def run(cmd):
@@ -50,9 +53,9 @@ def run(cmd):
 
 
 def pauses_from_ass(path, pause_min=PAUSE_MIN):
-    """Паузы = гэпы между Dialogue-событиями .ass; плюс границы событий как
-    словесные границы (склейка «не посреди слова» валидна и там).
-    → ([(start,end)], word_boundaries, speech_end)."""
+    """Pauses = gaps between .ass Dialogue events; event boundaries are also
+    returned as word boundaries (a cut "not mid-word" is valid there too).
+    -> ([(start,end)], word_boundaries, speech_end)."""
     ts = lambda t: (lambda h, m, s: float(h) * 3600 + float(m) * 60 + float(s))(*t.split(":"))
     events = []
     with open(path, encoding="utf-8-sig") as f:
@@ -73,7 +76,7 @@ def pauses_from_ass(path, pause_min=PAUSE_MIN):
 
 
 def pauses_from_audio(path, pause_min=PAUSE_MIN, noise_db=-30):
-    """Fallback: silencedetect по аудиодорожке."""
+    """Fallback: silencedetect on the audio track."""
     out = run(["ffmpeg", "-i", path, "-af",
                "silencedetect=n=%ddB:d=%.2f" % (noise_db, pause_min),
                "-f", "null", "-"])
@@ -87,15 +90,15 @@ def pauses_from_audio(path, pause_min=PAUSE_MIN, noise_db=-30):
 
 
 def cut_points(pauses, boundaries=()):
-    """Точки склейки: середины пауз (сильные) + границы фраз/слов (слабые).
-    Both are guaranteed not mid-word (canon 2.2)."""
+    """Cut points: pause midpoints (strong) + phrase/word boundaries (weak).
+    Both are guaranteed not mid-word."""
     return sorted(set([round((a + b) / 2, 2) for a, b in pauses] + list(boundaries)))
 
 
 def plan_overlays(brolls, points, speech_end):
-    """СЛОЙ 1 (canon §1): бироллы по СМЫСЛУ,
-    границы строго на паузах, к зумам НЕ привязаны. Распределяем равномерно
-    (эталон v45: старты ~15% и ~60% ролика), конец — ближайшая пауза к +4с."""
+    """LAYER 1 (canon): B-roll by MEANING, edges strictly on pauses, not
+    tied to zooms. Spread evenly (reference: starts around ~15% and ~60% of
+    the runtime), end snaps to the nearest pause to +4s."""
     n = len(brolls)
     if not n or not points:
         return []
@@ -117,9 +120,10 @@ def plan_overlays(brolls, points, speech_end):
 
 
 def plan_zoom_cuts(points, speech_end, overlays):
-    """СЛОЙ 2 (canon §2): зумы ТОЛЬКО в зонах, свободных
-    от бироллов, с запасом >= BROLL_CLEAR; зумов в окнах бироллов нет В СПЕКЕ
-    (canon §1); зазор между зумами <2с — брак, не создаём; границы на паузах."""
+    """LAYER 2 (canon): zooms ONLY in zones free of B-roll, with a
+    >=BROLL_CLEAR clearance; zoom_cuts never exist inside a B-roll window
+    in the spec at all; a gap between zooms below 2s is a defect, so it is
+    never created; edges land on pauses."""
     forb = [(o["start"] - BROLL_CLEAR, o["end"] + BROLL_CLEAR) for o in overlays]
 
     def free_span(a, b):
@@ -144,44 +148,56 @@ def plan_zoom_cuts(points, speech_end, overlays):
 
 def main():
     ap = argparse.ArgumentParser(description="Two-layer auto-timing: B-roll + zoom cuts per the editing canon")
-    ap.add_argument("--ass", help=".ass транскрипт (источник пауз, приоритетный)")
-    ap.add_argument("--media", help="видео/аудио для silencedetect (fallback или --verify)")
-    ap.add_argument("--brolls", nargs="*", default=[], help="файлы B-roll по порядку")
-    ap.add_argument("--out", help="куда положить JSON-фрагмент спеки")
+    ap.add_argument("--ass", help=".ass transcript (preferred pause source)")
+    ap.add_argument("--media", help="video/audio for silencedetect (fallback, or --verify)")
+    ap.add_argument("--brolls", nargs="*", default=[], help="B-roll files, in order")
+    ap.add_argument("--out", help="where to write the spec JSON fragment")
     ap.add_argument("--pause-min", type=float, default=PAUSE_MIN)
+    ap.add_argument("--overlays", help="JSON of manual B-roll windows: zooms are recomputed around them")
     args = ap.parse_args()
 
-    if args.ass:
+    if args.ass and args.media:
+        # PAUSES FROM AUDIO (perceptual ground truth), word boundaries from .ass, speech end from .ass
+        pauses, _, _ = pauses_from_audio(args.media, args.pause_min)
+        _, boundaries, speech_end = pauses_from_ass(args.ass, args.pause_min)
+        src = "audio:%s + ass:%s" % (args.media, args.ass)
+    elif args.ass:
         pauses, boundaries, speech_end = pauses_from_ass(args.ass, args.pause_min)
-        src = "ass:%s" % args.ass
+        src = "ass:%s (WARN: pauses from the subtitle grid; passing --media too is more reliable)" % args.ass
     elif args.media:
         pauses, boundaries, speech_end = pauses_from_audio(args.media, args.pause_min)
         src = "audio:%s" % args.media
     else:
-        print("Нужен --ass или --media", file=sys.stderr)
+        print("Need --ass or --media", file=sys.stderr)
         sys.exit(1)
 
-    # ВАЖНО: для границ бироллов брать только РЕАЛЬНЫЕ паузы (аудио/гэпы),
-    # не границы субтитровых событий (canon §3). Границы событий — только для зумов.
+    # IMPORTANT: B-roll boundaries only use REAL pauses (audio/gaps), not
+    # subtitle-event boundaries. Event boundaries are only used for zooms.
     pause_points = cut_points(pauses)
     all_points = cut_points(pauses, boundaries)
 
-    # СЛОЙ 1: бироллы (показать ревьюеру без зумов!) → СЛОЙ 2: зумы в свободных зонах
-    overlays = plan_overlays(args.brolls, pause_points, speech_end)
+    # LAYER 1: B-roll (show the reviewer a version WITHOUT zooms first) -> LAYER 2: zooms in free zones
+    # --overlays: manual B-roll windows (JSON [{path,start,end}]) — zooms are recomputed around them
+    if args.overlays:
+        with open(args.overlays) as f:
+            overlays = json.load(f)
+    else:
+        overlays = plan_overlays(args.brolls, pause_points, speech_end)
     zoom_cuts = plan_zoom_cuts(all_points, speech_end, overlays)
 
     result = {"zoom_cuts": zoom_cuts, "overlays": overlays,
               "_meta": {"pauses_source": src, "speech_end": round(speech_end, 2),
                         "pauses": [[round(a, 2), round(b, 2)] for a, b in pauses],
-                        "workflow": "СЛОЙ 1 (overlays) показать ревьюеру БЕЗ зумов; "
-                                    "zoom_cuts добавлять только после ОК",
-                        "rules": "editing canon v2: zooms only in broll-free zones, brolls placed by meaning on pauses"}}
+                        "workflow": "show LAYER 1 (overlays) to the reviewer WITHOUT "
+                                    "zooms first; add zoom_cuts only after their OK",
+                        "rules": "editing canon v2: zooms only in broll-free zones, "
+                                 "brolls placed by meaning on pauses, no masking required"}}
     text = json.dumps(result, indent=2, ensure_ascii=False)
     if args.out:
         with open(args.out, "w") as f:
             f.write(text)
     print(text)
-    print("\n# zoom_cuts: %d, overlays: %d, speech_end=%.2fs, пауз=%d"
+    print("\n# zoom_cuts: %d, overlays: %d, speech_end=%.2fs, pauses=%d"
           % (len(zoom_cuts), len(overlays), speech_end, len(pauses)),
           file=sys.stderr)
     sys.exit(0)

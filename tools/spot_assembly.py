@@ -1,41 +1,57 @@
 #!/usr/bin/env python3
 """
-fxpro_spot_assembly.py — детерминированный движок сборки FX Pro спота.
-v2 (2026-07-01): ПОЛНАЯ спека одним проходом — база (talking-head + B-roll +
-packshot) + zoom-cuts + SFX + музыка + субтитры + risk warning + QC v2.
+spot_assembly.py — deterministic spot assembly engine.
+v2: ONE full spec in one pass — base (talking-head + B-roll + packshot) +
+zoom-cuts + SFX + music + captions + risk warning + QC v2.
+v3: optional pitch-preserving speedup (atempo, applied as the very last pass
+over the already-finished video — captions/music/risk warning are already
+baked in, so nothing needs re-timing, everything compresses in sync);
+caption_preset + caption_font (ASS force_style on top of the .ass file, 4
+built-in styles); per-user config file (see load_user_config).
 
-Урок v19: ASSEMBLER собирал только базу, музыка/сабы/risk warning были ручными
-ffmpeg-шагами → один прогон их забыл → «всё сломано». Теперь build исполняет
-ВЕСЬ current_spot_spec, ручных пост-шагов нет по построению.
-Урок v24: музыка на −54 dB = тишина → build-time проверка уровня WAV.
+Lesson learned early on: an assembler that only builds the base and leaves
+music/captions/risk-warning as separate manual ffmpeg steps WILL lose a
+layer on some run — "everything is broken". So `build` executes the ENTIRE
+spec; there are no manual post-steps by construction.
+Also learned: a music track that measures near-silence (very low mean dB)
+is effectively silent after mixing — hence the build-time loudness check.
 
-Использование:
-  # Полная сборка по спеке (единственный канонический путь):
-  python3 fxpro_spot_assembly.py build --spec spec.json --out spot_vN.mp4
-  # QC готового mp4; со спекой включаются слоевые проверки (сабы/музыка/risk):
-  python3 fxpro_spot_assembly.py qc --in spot_vN.mp4 [--spec spec.json]
+Usage:
+  # Full build from spec (the one canonical path):
+  python3 spot_assembly.py build --spec spec.json --out spot_vN.mp4 \
+      [--speedup 1.1] [--user-config user_config.yaml]
+  # QC an existing mp4; passing --spec enables the layer-level checks:
+  python3 spot_assembly.py qc --in spot_vN.mp4 [--spec spec.json]
 
-Формат spec.json (все поля кроме talking_head опциональны; старые спеки v1 валидны):
+spec.json format (every field except talking_head is optional; v1/v2 specs remain valid):
 {
   "talking_head": "artifacts/th.mp4",
-  "packshot": "artifacts/packshot.mp4",      # mp4 или png/jpg
-  "packshot_duration": 2.0,                  # для картинки
-  "broll_scale_h": 1.0,                      # LOCKED 2026-07-01: fit-height
+  "th_end": 28.98,                           # optional: trim TH tail (end of last phrase +0.2s)
+  "packshot": "artifacts/packshot.mp4",      # mp4 or png/jpg
+  "packshot_duration": 2.0,                  # for a still image
+  "broll_scale_h": 1.0,                      # LOCKED: fit-height
   "broll_align": "center",
   "overlays": [{"path": "...", "start": 1.7, "end": 7.0}],
   "zoom_cuts": [{"start": 1.7, "end": 4.2, "scale": 1.15}],
-  "zoom_baked": true,                        # true = зумы уже в talking_head файле
+  "zoom_baked": true,                        # true = zooms already baked into talking_head
   "sfx_whoosh": [{"start": 1.7, "file": "artifacts/whoosh.wav", "gain": 1.0}],
   "music": "artifacts/music.wav",
   "music_weight": 0.40,
   "subtitles": "artifacts/subs.ass",
-  "fonts_dir": "artifacts/fonts",            # шрифты для .ass (Inter-Bold и т.п.)
+  "fonts_dir": "artifacts/fonts",            # fonts for the .ass (Inter-Bold etc.)
+  "caption_preset": "classic_red_box",       # v3, optional: see CAPTION_PRESETS
+  "caption_font": "Inter-Bold",              # v3, optional: FontName override
+  "speedup": 1.1,                            # v3, optional: 1.0/omitted = off
   "risk_warning": {"text": "Trade responsibly: capital is at risk.",
-                   "fontsize": 42, "y": 1344, "end": null}  # end=null → авто до пэкшота
+                   "fontsize": 42, "y": 1344, "end": null}  # end=null -> auto, up to the packshot
 }
 
-Канон вывода: 1080x1920, 30 fps, yuv420p, SAR 1:1, аудио 48k stereo AAC.
-Коды возврата: 0 — успех и QC PASS; 2 — QC/pre-check FAIL; 1 — ошибка исполнения.
+All timestamps in the spec (th_end, overlays, zoom_cuts, risk_warning.end) are
+in the ORIGINAL timeline BEFORE speedup: speedup runs as the last pass over
+the fully assembled video, so nothing needs manual re-timing.
+
+Canonical output: 1080x1920, 30 fps, yuv420p, SAR 1:1, 48k stereo AAC audio.
+Exit codes: 0 = success and QC PASS; 2 = QC/pre-check FAIL; 1 = execution error.
 """
 
 import argparse
@@ -47,22 +63,56 @@ import subprocess
 import sys
 import tempfile
 
-W, H = 1080, 1920          # канон 9:16
+W, H = 1080, 1920          # canonical 9:16
 FPS = 30
 AR = 48000                 # audio rate
 
-MUSIC_MIN_DB = -35.0       # WAV тише — считаем битым (урок v24: −54 dB)
-LAST_SUB_MIN = 2.0         # мягкая норма длительности последнего саба (canon)
+MUSIC_MIN_DB = -35.0       # a WAV quieter than this is treated as broken/silent
+LAST_SUB_MIN = 2.0         # soft minimum duration for the last caption event
 
-RISK_DEFAULTS = {          # RISK_WARNING_SPEC из ledger (v18)
+RISK_DEFAULTS = {
     "text": "Trade responsibly: capital is at risk.",
     "fontsize": 42,
     "y": 1344,
     "fontcolor": "white",
 }
 
+# v3: caption presets — ASS force_style overrides applied on top of the .ass
+# file (the .ass itself is never touched; the style is swapped at render
+# time via subtitles=...:force_style=). caption_font (spec) is layered on
+# top of any preset as FontName — the font file still needs to live in
+# fonts_dir. Emoji accents inside caption text are an authoring choice made
+# by whoever writes the transcript/.ass, not something this tool hardcodes
+# (see the SKILL.md judgment points).
+CAPTION_PRESETS = {
+    "classic_red_box": {           # canon default: red box, MarginV=420
+        # NOTE: in ASS BorderStyle=3 (opaque box), libass takes the BOX
+        # color from OutlineColour, not BackColour — that tripped up the
+        # first version of this preset during testing. Outline also doubles
+        # as the box's padding here, so it can't be 0 or the box collapses.
+        "BorderStyle": 3, "Outline": 4, "Shadow": 0,
+        "PrimaryColour": "&H00FFFFFF", "OutlineColour": "&H000000FF",
+        "FontSize": 20, "MarginV": 420,
+    },
+    "clean_outline": {              # no box, white text with an outline
+        "BorderStyle": 1, "Outline": 3, "Shadow": 0,
+        "PrimaryColour": "&H00FFFFFF", "OutlineColour": "&H00000000",
+        "FontSize": 20, "MarginV": 420,
+    },
+    "large_emoji": {                 # large, bold — meant for emoji-accented text
+        "BorderStyle": 1, "Outline": 2, "Shadow": 1, "Bold": 1,
+        "PrimaryColour": "&H00FFFFFF", "OutlineColour": "&H00000000",
+        "FontSize": 26, "MarginV": 420,
+    },
+    "minimal_bottom": {              # minimal, closer to the bottom edge
+        "BorderStyle": 1, "Outline": 1, "Shadow": 0,
+        "PrimaryColour": "&H00FFFFFF", "OutlineColour": "&H00000000",
+        "FontSize": 16, "MarginV": 80,
+    },
+}
 
-# ----------------------------- утилиты -----------------------------
+
+# ----------------------------- utilities -----------------------------
 
 def run(cmd, capture=True):
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -94,14 +144,14 @@ def is_image(path):
 
 
 def audio_mean_db(path):
-    """mean_volume файла в dB (volumedetect)."""
+    """mean_volume of a file in dB (volumedetect)."""
     out = run(["ffmpeg", "-i", path, "-af", "volumedetect", "-f", "null", "-"])
     m = re.search(r"mean_volume:\s*(-?\d+\.?\d*) dB", out)
     return float(m.group(1)) if m else -99.0
 
 
 def ff_escape(path):
-    """Экранирование пути для аргумента фильтра (subtitles=filename=...)."""
+    """Escape a path for use inside a filter argument (subtitles=filename=...)."""
     return path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
@@ -110,8 +160,16 @@ def drawtext_escape(text):
                 .replace("'", "\\'").replace(",", "\\,").replace("%", "\\%"))
 
 
+def _ass_color_to_rgb(ass_color):
+    """ASS &HAABBGGRR (or &HBBGGRR) -> (r, g, b) ints 0-255."""
+    h = (ass_color or "").upper().replace("&H", "").replace("&", "")
+    h = h.rjust(8, "0")
+    bb, gg, rr = h[2:4], h[4:6], h[6:8]
+    return int(rr, 16), int(gg, 16), int(bb, 16)
+
+
 def find_bold_font(fonts_dir=None):
-    """Файл жирного шрифта для drawtext (risk warning)."""
+    """A bold font file for drawtext (risk warning)."""
     cands = []
     if fonts_dir:
         cands += sorted(glob.glob(os.path.join(fonts_dir, "*Bold*.ttf")))
@@ -124,10 +182,10 @@ def find_bold_font(fonts_dir=None):
     return None
 
 
-# ----------------------------- парс .ass -----------------------------
+# ----------------------------- .ass parsing -----------------------------
 
 def parse_ass(path):
-    """→ {"fontname": str, "events": [(start,end)], "margin_v": int, "play_res_y": int}"""
+    """-> {"fontname": str, "events": [(start,end)], "margin_v": int, "play_res_y": int}"""
     fontname, margin_v, play_res_y = None, 0, 1280
     events = []
     ts = lambda t: (lambda h, m, s: float(h) * 3600 + float(m) * 60 + float(s))(*t.split(":"))
@@ -150,7 +208,7 @@ def parse_ass(path):
 
 
 def font_available(fontname, fonts_dir):
-    """Есть ли файл шрифта под имя из .ass в fonts_dir."""
+    """Is there a font file matching the .ass fontname inside fonts_dir."""
     if not fonts_dir or not os.path.isdir(fonts_dir):
         return None
     want = re.sub(r"[^a-z0-9]", "", (fontname or "").lower())
@@ -162,10 +220,10 @@ def font_available(fontname, fonts_dir):
     return None
 
 
-# ----------------------------- нормализация спеки -----------------------------
+# ----------------------------- spec normalization -----------------------------
 
 def normalize_spec(spec, spec_dir="."):
-    """Единый вид спеки: алиасы, дефолты, абсолютные пути."""
+    """Canonical shape of the spec: aliases, defaults, absolute paths."""
     s = dict(spec)
 
     def ap(p):
@@ -180,27 +238,33 @@ def normalize_spec(spec, spec_dir="."):
     s["sfx"] = [dict(x, file=ap(x["file"]), gain=float(x.get("gain", 1.0))) for x in sfx]
     s["zoom_cuts"] = s.get("zoom_cuts", [])
     s["music_weight"] = float(s.get("music_weight", 0.25))
+    s["speedup"] = float(s.get("speedup") or 1.0)   # v3: 1.0 = off (default)
+    s["caption_preset"] = s.get("caption_preset")   # v3: None = use the .ass's own style
+    s["caption_font"] = s.get("caption_font")        # v3: font name (file lives in fonts_dir)
+    if s["caption_preset"] and s["caption_preset"] not in CAPTION_PRESETS:
+        raise ValueError("Unknown caption_preset '%s', available: %s"
+                         % (s["caption_preset"], ", ".join(sorted(CAPTION_PRESETS))))
     if s.get("risk_warning") in (True, {}):
         s["risk_warning"] = dict(RISK_DEFAULTS)
     elif isinstance(s.get("risk_warning"), dict):
         s["risk_warning"] = dict(RISK_DEFAULTS, **s["risk_warning"])
-    # zoom_baked=True по умолчанию, если talking_head уже с зумами (имя *_zoom_*)
+    # zoom_baked defaults to True if talking_head already looks pre-zoomed (filename has "zoom")
     if "zoom_baked" not in s:
         s["zoom_baked"] = "zoom" in os.path.basename(s.get("talking_head", "")).lower()
     return s
 
 
-# ----------------------------- pre-checks (до сборки) -----------------------------
+# ----------------------------- pre-checks (before assembly) -----------------------------
 
 def pre_checks(spec):
-    """Проверка входов ДО дорогой сборки. → (ok, report)."""
+    """Validate inputs BEFORE the expensive build. -> (ok, report)."""
     rep, ok = [], True
 
     def need(path, what):
         nonlocal ok
         if not path or not os.path.exists(path):
             ok = False
-            rep.append("FAIL нет файла (%s): %s" % (what, path))
+            rep.append("FAIL missing file (%s): %s" % (what, path))
             return False
         return True
 
@@ -212,55 +276,63 @@ def pre_checks(spec):
     for x in spec["sfx"]:
         need(x["file"], "sfx")
 
-    # музыка: существует + уровень (урок v24: −54 dB WAV = тишина после микса)
+    # music: exists + loudness (a near-silent WAV mixes in as silence)
     if spec.get("music") and need(spec["music"], "music"):
         db = audio_mean_db(spec["music"])
         if db <= MUSIC_MIN_DB:
             ok = False
-            rep.append("FAIL музыка слишком тихая: mean %.1f dB (порог %.0f). "
-                       "Нормализуй WAV (loudnorm) перед сборкой." % (db, MUSIC_MIN_DB))
+            rep.append("FAIL music too quiet: mean %.1f dB (threshold %.0f). "
+                       "Normalize the WAV (loudnorm) before building." % (db, MUSIC_MIN_DB))
         else:
-            rep.append("OK музыка: mean %.1f dB" % db)
+            rep.append("OK music: mean %.1f dB" % db)
 
-    # субтитры: файл + шрифт + длительность последнего саба
+    # captions: file + font + duration of the last caption event
     if spec.get("subtitles") and need(spec["subtitles"], "subtitles"):
         info = parse_ass(spec["subtitles"])
         if not info["events"]:
             ok = False
-            rep.append("FAIL в .ass нет ни одного Dialogue")
+            rep.append("FAIL .ass has no Dialogue events")
         else:
             last = info["events"][-1]
             if last[1] - last[0] < LAST_SUB_MIN:
-                rep.append("WARN последний саб %.2fs (<%.1fs) — canon asks 2+s "
-                           "(canon); проверь читаемость" % (last[1] - last[0], LAST_SUB_MIN))
+                rep.append("WARN last caption is %.2fs (<%.1fs) — canon asks for 2+s, "
+                           "check readability" % (last[1] - last[0], LAST_SUB_MIN))
         f = font_available(info["fontname"], spec.get("fonts_dir"))
         if info["fontname"] and not f:
             ok = False
-            rep.append("FAIL шрифт '%s' не найден в fonts_dir=%s — ffmpeg молча "
-                       "подставит fallback (canon). Положи .ttf." %
+            rep.append("FAIL font '%s' not found in fonts_dir=%s — ffmpeg will silently "
+                       "fall back to a default font. Add the .ttf." %
                        (info["fontname"], spec.get("fonts_dir")))
         elif f:
-            rep.append("OK шрифт '%s' → %s" % (info["fontname"], os.path.basename(f)))
+            rep.append("OK font '%s' -> %s" % (info["fontname"], os.path.basename(f)))
+        # v3: caption_font — an override on top of the preset/.ass style, the
+        # font file still has to live in fonts_dir or ffmpeg falls back silently
+        if spec.get("caption_font"):
+            cf = font_available(spec["caption_font"], spec.get("fonts_dir"))
+            if not cf:
+                ok = False
+                rep.append("FAIL caption_font '%s' not found in fonts_dir=%s — "
+                           "add the brand .ttf." %
+                           (spec["caption_font"], spec.get("fonts_dir")))
+            else:
+                rep.append("OK caption_font '%s' -> %s" %
+                           (spec["caption_font"], os.path.basename(cf)))
 
     if spec.get("risk_warning"):
         fnt = find_bold_font(spec.get("fonts_dir"))
         if not fnt:
             ok = False
-            rep.append("FAIL не найден bold-шрифт для risk warning (drawtext)")
+            rep.append("FAIL no bold font found for the risk warning (drawtext)")
         else:
-            rep.append("OK risk warning шрифт: %s" % os.path.basename(fnt))
+            rep.append("OK risk warning font: %s" % os.path.basename(fnt))
 
-    # cut-mask check removed per canon: zooms must not exist in broll windows.
-    # # (zoom_cuts must not exist inside B-roll windows at all;
-    # на фильтрацию ассемблером). Это делает одновременное маскирование обоих B-roll сплайсов
-    # masking would violate canon 2.1 and 2.8.
-    # 
     return ok, rep
 
 
-# ----------------------------- резюмируемость -----------------------------
-# Сборка может не влезать в один вызов оркестратора (таймаут шелла). --workdir
-# делает шаги идемпотентными: готовый файл скипается, битый (.part) переделывается.
+# ----------------------------- resumability -----------------------------
+# A build may not fit into a single orchestrator call (shell timeout).
+# --workdir makes every step idempotent: a finished file is skipped, a
+# half-written one (.part) is redone.
 RESUME = False
 
 
@@ -277,19 +349,20 @@ def _part(dst):
     return dst + ".part.mp4"
 
 
-# ----------------------------- базовая сборка -----------------------------
+# ----------------------------- base assembly -----------------------------
 
 def _canon_video_filter():
     return ("scale=%d:%d:force_original_aspect_ratio=increase,"
             "crop=%d:%d,setsar=1,fps=%d,format=yuv420p" % (W, H, W, H, FPS))
 
 
-def normalize_base(src, dst):
+def normalize_base(src, dst, t_end=None):
+    """t_end — trims the talking-head tail (canon: end of the last phrase +0.2s)."""
     if _done(dst):
         return dst
     vf = _canon_video_filter()
     p = probe(src)
-    cmd = ["ffmpeg", "-y", "-i", src, "-vf", vf]
+    cmd = ["ffmpeg", "-y", "-i", src] + (["-t", "%.3f" % t_end] if t_end else []) + ["-vf", vf]
     if p["has_audio"]:
         cmd += ["-c:a", "aac", "-ar", str(AR), "-ac", "2"]
     else:
@@ -304,8 +377,8 @@ def normalize_base(src, dst):
 
 
 def apply_zoom_cuts(base, cuts, dst, tmp):
-    """Укрупнения на talking-head: прямая склейка (без плавного зума), canon 2.5.
-    Каждый zoom-кусок: центр-кроп 1/scale и масштаб обратно в канон."""
+    """Punch-in zooms on the talking-head: hard cut in/out (no smooth zoom),
+    per canon. Each zoom segment: center-crop 1/scale and scale back to canon."""
     dur = probe(base)["duration"]
     cuts = sorted([c for c in cuts if float(c["end"]) > float(c["start"])],
                   key=lambda c: float(c["start"]))
@@ -349,7 +422,7 @@ def apply_zoom_cuts(base, cuts, dst, tmp):
 
 def make_overlay_segment(base, seg_start, seg_dur, broll, broll_scale_h, dst,
                          broll_align="center"):
-    """Фон = размытая база, поверх B-roll (fit-height при scale_h=1.0, canon §3)."""
+    """Background = blurred base, B-roll composited on top (fit-height when scale_h=1.0)."""
     if _done(dst):
         return dst
     bh = int(H * broll_scale_h)
@@ -433,13 +506,14 @@ def concat_segments(segments, dst):
 
 
 def build_base(spec, out_path, tmp):
-    """Этап 1: talking-head (+zoom-cuts) + B-roll overlays + packshot → base."""
+    """Stage 1: talking-head (+zoom-cuts) + B-roll overlays + packshot -> base."""
     th = spec["talking_head"]
     overlays = sorted(spec.get("overlays", []), key=lambda o: float(o["start"]))
     broll_scale_h = float(spec.get("broll_scale_h", 1.0))
     broll_align = spec.get("broll_align", "center")
 
-    base = normalize_base(th, os.path.join(tmp, "base.mp4"))
+    base = normalize_base(th, os.path.join(tmp, "base.mp4"),
+                          t_end=spec.get("th_end"))
     if spec.get("zoom_cuts") and not spec.get("zoom_baked"):
         base = apply_zoom_cuts(base, spec["zoom_cuts"],
                                os.path.join(tmp, "base_zoom.mp4"), tmp)
@@ -474,9 +548,9 @@ def build_base(spec, out_path, tmp):
 
 
 def post_process(spec, base_path, main_dur, out_path):
-    """Этап 2 (один ffmpeg-проход): SFX + музыка + субтитры + risk warning.
-    main_dur — длительность ДО пэкшота (risk warning не заезжает на пэкшот,
-    canon §4.7)."""
+    """Stage 2 (one ffmpeg pass): SFX + music + captions + risk warning.
+    main_dur — duration BEFORE the packshot (the risk warning must not run
+    into the packshot)."""
     if _done(out_path):
         return out_path
     total = probe(base_path)["duration"]
@@ -486,6 +560,12 @@ def post_process(spec, base_path, main_dur, out_path):
         sub = "subtitles=filename='%s'" % ff_escape(spec["subtitles"])
         if spec.get("fonts_dir"):
             sub += ":fontsdir='%s'" % ff_escape(spec["fonts_dir"])
+        style = dict(CAPTION_PRESETS.get(spec.get("caption_preset") or "", {}))
+        if spec.get("caption_font"):
+            style["FontName"] = spec["caption_font"]
+        if style:
+            style_str = ",".join("%s=%s" % (k, v) for k, v in style.items())
+            sub += ":force_style='%s'" % style_str
         vf_parts.append(sub)
     rw = spec.get("risk_warning")
     if rw:
@@ -533,9 +613,33 @@ def post_process(spec, base_path, main_dur, out_path):
     return _finish(_part(out_path), out_path)
 
 
+def apply_speedup(src, dst, factor):
+    """v3: pitch-preserving speedup — atempo (audio) + setpts (video).
+    Applied LAST, over the already-fully-assembled video (captions are
+    already baked into the pixels, music/risk warning already mixed in) —
+    so the spec/captions do not need re-timing: everything compresses
+    uniformly and stays in sync by construction. atempo, not asetrate
+    (asetrate changes pitch along with speed, which is exactly what this
+    flag is meant to avoid)."""
+    if _done(dst):
+        return dst
+    factor = float(factor)
+    # atempo is only valid in the 0.5-2.0 range; one node is enough for 1.1x
+    atempo = "atempo=%.4f" % factor if 0.5 <= factor <= 2.0 else \
+             ",".join(["atempo=2.0"] * int(factor // 2) + ["atempo=%.4f" % (factor / (2.0 ** int(factor // 2)))])
+    run(["ffmpeg", "-y", "-i", src,
+         "-vf", "setpts=PTS/%.4f,fps=%d" % (factor, FPS),
+         "-af", atempo,
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+         "-pix_fmt", "yuv420p", "-r", str(FPS),
+         "-c:a", "aac", "-ar", str(AR), "-ac", "2",
+         "-movflags", "+faststart", _part(dst)])
+    return _finish(_part(dst), dst)
+
+
 def build(spec, out_path, workdir=None):
-    """workdir → идемпотентная резюмируемая сборка: повторный вызов доделывает
-    недостающие шаги (для оркестраторов с таймаутом шелла)."""
+    """workdir -> resumable build: a repeat call finishes whatever steps are
+    still missing (for orchestrators with a shell timeout)."""
     global RESUME
     if workdir:
         os.makedirs(workdir, exist_ok=True)
@@ -546,14 +650,22 @@ def build(spec, out_path, workdir=None):
         tmp_ctx = tempfile.TemporaryDirectory()
         tmp = tmp_ctx.name
     try:
+        speedup = float(spec.get("speedup") or 1.0)
+        final_target = out_path
+        if speedup != 1.0:
+            final_target = os.path.join(tmp, "pre_speedup.mp4")
+
         needs_post = bool(spec.get("sfx") or spec.get("music")
                           or spec.get("subtitles") or spec.get("risk_warning"))
         if needs_post:
             base = os.path.join(tmp, "assembled_base.mp4")
             _, main_dur = build_base(spec, base, tmp)
-            post_process(spec, base, main_dur, out_path)
+            post_process(spec, base, main_dur, final_target)
         else:
-            _, main_dur = build_base(spec, out_path, tmp)
+            _, main_dur = build_base(spec, final_target, tmp)
+
+        if speedup != 1.0:
+            apply_speedup(final_target, out_path, speedup)
     finally:
         if tmp_ctx:
             tmp_ctx.cleanup()
@@ -574,18 +686,19 @@ def _pixels(dst):
 
 
 def qc(path, spec=None, strict=True):
-    """QC v2. Базовые проверки + слоевые (по спеке): музыка слышна, сабы вшиты,
-    risk warning на видео и НЕ на пэкшоте. → (ok, report)."""
+    """QC v2. Basic checks + layer checks (with a spec): music audible,
+    captions burned in, risk warning present and NOT over the packshot.
+    -> (ok, report)."""
     report, ok = [], True
     p = probe(path)
 
-    # 1) формат
+    # 1) format
     if (p["width"], p["height"]) != (W, H):
         ok = False
-        report.append("FAIL формат: %dx%d, ожидается %dx%d (9:16)"
+        report.append("FAIL format: %dx%d, expected %dx%d (9:16)"
                       % (p["width"], p["height"], W, H))
     else:
-        report.append("OK формат: %dx%d (9:16)" % (W, H))
+        report.append("OK format: %dx%d (9:16)" % (W, H))
 
     # 2) letterbox
     out = run(["ffmpeg", "-i", path, "-vf", "cropdetect=24:2:0", "-f", "null", "-"])
@@ -594,37 +707,37 @@ def qc(path, spec=None, strict=True):
         cw, ch, cx, cy = map(int, crops[-1])
         if cw < W - 4 or ch < H - 4:
             ok = False
-            report.append("FAIL letterbox: контент %dx%d в кадре %dx%d"
+            report.append("FAIL letterbox: content %dx%d in a %dx%d frame"
                           % (cw, ch, W, H))
         else:
-            report.append("OK без letterbox (контент %dx%d)" % (cw, ch))
+            report.append("OK no letterbox (content %dx%d)" % (cw, ch))
     else:
-        report.append("WARN cropdetect не дал результата")
+        report.append("WARN cropdetect returned nothing")
 
-    # 3) чёрные кадры
+    # 3) black frames
     out = run(["ffmpeg", "-i", path, "-vf",
                "blackdetect=d=0.05:pix_th=0.03", "-f", "null", "-"])
     blacks = re.findall(r"black_start:(\d+\.?\d*) black_end:(\d+\.?\d*)", out)
     if blacks:
         ok = False
         spans = ", ".join("%.2f-%.2fs" % (float(a), float(b)) for a, b in blacks)
-        report.append("FAIL чёрные кадры: %s" % spans)
+        report.append("FAIL black frames: %s" % spans)
     else:
-        report.append("OK без чёрных кадров/стыков")
+        report.append("OK no black frames/joins")
 
-    # 4) звук
+    # 4) audio
     if not p["has_audio"]:
         ok = False
-        report.append("FAIL нет аудиодорожки")
+        report.append("FAIL no audio track")
     else:
         mean = audio_mean_db(path)
         if mean <= -50.0:
             ok = False
-            report.append("FAIL звук почти тишина (mean %.1f dB)" % mean)
+            report.append("FAIL audio is near-silent (mean %.1f dB)" % mean)
         else:
-            report.append("OK звук (mean %.1f dB)" % mean)
+            report.append("OK audio (mean %.1f dB)" % mean)
 
-    # ---- слоевые проверки (нужна спека) ----
+    # ---- layer checks (need a spec) ----
     if spec:
         packshot_dur = 0.0
         if spec.get("packshot"):
@@ -633,46 +746,65 @@ def qc(path, spec=None, strict=True):
                             else probe(spec["packshot"])["duration"])
         main_dur = p["duration"] - packshot_dur
 
-        # 5) музыка слышна: в основной части не должно быть тишины >2с
-        #    (войсовер имеет паузы; музыка обязана их заполнять — урок v24/v25)
+        # 5) music audible: no silence >2s in the main part (the voiceover
+        #    has pauses; the music track must fill them)
         if spec.get("music"):
             out = run(["ffmpeg", "-t", "%.2f" % max(main_dur, 1), "-i", path,
                        "-af", "silencedetect=n=-45dB:d=2.0", "-f", "null", "-"])
             sil = re.findall(r"silence_start:\s*(-?\d+\.?\d*)", out)
             if sil:
                 ok = False
-                report.append("FAIL музыка не слышна: тишина >2с в основной части "
-                              "(%d уч.) — слой музыки потерян или слишком тихий" % len(sil))
+                report.append("FAIL music not audible: silence >2s in the main part "
+                              "(%d spans) — the music layer is lost or too quiet" % len(sil))
             else:
-                report.append("OK музыка: пауз-тишины в основной части нет")
+                report.append("OK music: no silent gaps in the main part")
 
-        # 6) субтитры вшиты: красный бокс в кадре на времени активного саба
+        # 6) captions burned in: check for the preset's own color in-frame
+        # during an active event. classic_red_box (or no preset set, i.e.
+        # whatever style already lives in the .ass — historically always the
+        # red box) keeps the original red-box pixel check; the other v3
+        # presets have no box, so we check for their (white) PrimaryColour
+        # text instead, same technique already used for the risk warning.
         if spec.get("subtitles") and os.path.exists(spec["subtitles"]):
             info = parse_ass(spec["subtitles"])
+            preset_name = spec.get("caption_preset")
+            style = CAPTION_PRESETS.get(preset_name, {})
+            uses_box = style.get("BorderStyle") == 3 or not preset_name
             if info["events"]:
                 mid_ev = info["events"][len(info["events"]) // 2]
                 t = (mid_ev[0] + mid_ev[1]) / 2
                 with tempfile.TemporaryDirectory() as td:
                     px = _pixels(_grab_frame(path, t, os.path.join(td, "f.png")))
-                    band = px[H // 2:, :, :]  # нижняя половина кадра
-                    red = ((band[:, :, 0] > 150) & (band[:, :, 1] < 90)
-                           & (band[:, :, 2] < 90)).sum()
-                if red < 500:
+                    band = px[H // 2:, :, :]  # bottom half of the frame
+                    if uses_box:
+                        box_rgb = _ass_color_to_rgb(style.get("OutlineColour", "&H000000FF"))
+                        count = ((abs(band[:, :, 0].astype("int16") - box_rgb[0]) < 60)
+                                & (abs(band[:, :, 1].astype("int16") - box_rgb[1]) < 60)
+                                & (abs(band[:, :, 2].astype("int16") - box_rgb[2]) < 60)).sum()
+                        label, min_px = "box color", 500
+                    else:
+                        text_rgb = _ass_color_to_rgb(style.get("PrimaryColour", "&H00FFFFFF"))
+                        count = ((band[:, :, 0] > text_rgb[0] - 60)
+                                & (band[:, :, 1] > text_rgb[1] - 60)
+                                & (band[:, :, 2] > text_rgb[2] - 60)).sum()
+                        label, min_px = "text color", 150
+                if count < min_px:
                     ok = False
-                    report.append("FAIL субтитры не найдены в кадре t=%.1fs "
-                                  "(красный бокс: %d px) — слой сабов потерян" % (t, red))
+                    report.append("FAIL captions not found in frame at t=%.1fs "
+                                  "(%s: %d px) — the caption layer is lost" % (t, label, count))
                 else:
-                    report.append("OK субтитры вшиты (t=%.1fs, red box %d px)" % (t, red))
+                    report.append("OK captions burned in (t=%.1fs, %s %d px)" % (t, label, count))
 
-        # 7) risk warning: белый текст в своей полосе на видео, и НЕ на пэкшоте
+        # 7) risk warning: white text in its band on the video, NOT on the packshot
         rw = spec.get("risk_warning")
         if rw:
             import numpy as np
             y0 = max(0, int(rw.get("y", RISK_DEFAULTS["y"])) - 10)
             y1 = min(H, y0 + int(rw.get("fontsize", 42)) + 20)
             with tempfile.TemporaryDirectory() as td:
-                # статичный drawtext бел во ВСЕХ кадрах → берём min по 3 кадрам:
-                # движущийся белый контент в min гаснет, текст остаётся
+                # a static drawtext is white in EVERY frame -> take the min
+                # across 3 frames: moving white content cancels out in the
+                # min, the static text survives
                 times = [min(3.0, main_dur * 0.2), main_dur * 0.45, main_dur * 0.8]
                 bands = []
                 for i, t in enumerate(times):
@@ -683,10 +815,10 @@ def qc(path, spec=None, strict=True):
                          & (mn[:, :, 2] > 200)).sum()
                 if white < 150:
                     ok = False
-                    report.append("FAIL risk warning не найден (стабильно-белых px "
-                                  "в полосе y=%d..%d: %d)" % (y0, y1, white))
+                    report.append("FAIL risk warning not found (stable-white px "
+                                  "in band y=%d..%d: %d)" % (y0, y1, white))
                 else:
-                    report.append("OK risk warning на месте (%d px)" % white)
+                    report.append("OK risk warning present (%d px)" % white)
                 if packshot_dur > 0.3:
                     tp = p["duration"] - packshot_dur / 2
                     px2 = _pixels(_grab_frame(path, tp, os.path.join(td, "ps.png")))
@@ -694,22 +826,23 @@ def qc(path, spec=None, strict=True):
                     white2 = ((band2[:, :, 0] > 220) & (band2[:, :, 1] > 220)
                               & (band2[:, :, 2] > 220)).sum()
                     if white2 > 150 and white2 > white * 0.5:
-                        report.append("WARN возможно risk warning заезжает на пэкшот "
-                                      "(t=%.1fs, %d белых px) — проверь глазами "
-                                      "(canon 4.7)" % (tp, white2))
+                        report.append("WARN risk warning may be bleeding into the packshot "
+                                      "(t=%.1fs, %d white px) — check visually"
+                                      % (tp, white2))
                     else:
-                        report.append("OK risk warning не на пэкшоте")
+                        report.append("OK risk warning not on the packshot")
 
-    report.append("Длительность: %.2fs" % p["duration"])
+    report.append("Duration: %.2fs" % p["duration"])
     return ok, report
 
 
-# ----------------------------- perception-pass -----------------------------
+# ----------------------------- perception pass -----------------------------
 
 def perceive(path, spec, out_sheet):
-    """Контактный лист склеек: для каждой границы биролла/зума — кадр ДО и ПОСЛЕ
-    (±0.2с) в одной сетке + метрика видимости склейки (mean abs diff).
-    Агент обязан ПОСМОТРЕТЬ лист глазами (Read) перед отправкой ревьюеру."""
+    """Contact sheet of every cut: for each B-roll/zoom boundary, a frame
+    BEFORE and AFTER (+-0.2s) on one grid, plus a cut-visibility metric
+    (mean abs diff). Look at the sheet with your own eyes (Read) before
+    sending anything to a reviewer."""
     from PIL import Image, ImageDraw
     import numpy as np
     bounds = []
@@ -719,14 +852,14 @@ def perceive(path, spec, out_sheet):
     ov_ranges = [(float(o["start"]), float(o["end"])) for o in spec.get("overlays", [])]
     for z in spec.get("zoom_cuts", []):
         for t, nm in ((float(z["start"]), "zoom_in"), (float(z["end"]), "zoom_out")):
-            # зумы, целиком скрытые под бироллом, зрителю не видны — пропускаем
+            # zooms fully hidden under B-roll are invisible to the viewer, skip them
             hidden = any(a - 0.05 < t < b + 0.05 for a, b in ov_ranges)
             near_edge = any(abs(t - x) < 0.1 for x, _ in bounds)
             if not hidden or near_edge:
                 if not near_edge:
                     bounds.append((t, nm))
     bounds = sorted(set(bounds))
-    tw, th_ = 216, 384  # тайл 9:16
+    tw, th_ = 216, 384  # 9:16 tile
     rows = len(bounds)
     sheet = Image.new("RGB", (tw * 2 + 260, th_ * rows + 8 * (rows + 1)), (30, 32, 50))
     d = ImageDraw.Draw(sheet)
@@ -744,8 +877,8 @@ def perceive(path, spec, out_sheet):
             diff = float(np.abs(a - b).mean())
             visible = diff > 12.0
             report.append("%s %.2fs: diff=%.1f %s" % (
-                nm, t, diff, "OK склейка видна" if visible
-                else "WARN смены плана НЕ видно — склейка может резать глаз"))
+                nm, t, diff, "OK cut is visible" if visible
+                else "WARN no visible change of shot — this cut may look off"))
             d.text((10, y + 6), "%.2fs" % t, fill=(255, 255, 255))
             d.text((10, y + 26), nm, fill=(250, 56, 16) if "broll" in nm else (160, 163, 176))
             d.text((10, y + 46), "diff %.1f" % diff,
@@ -754,25 +887,69 @@ def perceive(path, spec, out_sheet):
     return report, out_sheet
 
 
+# ----------------------------- per-user config (v3) -----------------------------
+
+def load_user_config(path=None):
+    """Tiny YAML: flat "key: value" pairs, no nesting (avoids pulling in
+    PyYAML, which is outside this skill's declared dependencies). Lives in
+    the USER'S OWN project folder, not in the skill (the point is one shared
+    spot-assembly plus a personal config on top, instead of forking the
+    skill per user). Known keys: caption_preset, caption_font, speedup,
+    music_weight, dup_keep. Anything explicit in spec.json always wins over
+    the config; --speedup on the CLI wins over both spec.json and the config."""
+    path = path or "user_config.yaml"
+    if not os.path.exists(path):
+        return {}
+    cfg = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if not line or ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            k, v = k.strip(), v.strip().strip("\"'")
+            if v.lower() in ("true", "false"):
+                v = v.lower() == "true"
+            else:
+                try:
+                    v = float(v) if "." in v else int(v)
+                except ValueError:
+                    pass
+            cfg[k] = v
+    return cfg
+
+
+def apply_user_config_defaults(raw_spec, cfg):
+    """Config values fill in only the fields not already explicit in spec.json."""
+    for key in ("caption_preset", "caption_font", "speedup", "music_weight"):
+        if key in cfg and key not in raw_spec:
+            raw_spec[key] = cfg[key]
+    return raw_spec
+
+
 # ----------------------------- CLI -----------------------------
 
 def main():
     ap = argparse.ArgumentParser(
-        description="FX Pro spot assembly v2 — полная спека одним проходом + QC v2")
+        description="Spot assembly v3 — full spec in one pass + QC v2")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    b = sub.add_parser("build", help="pre-checks → сборка ВСЕЙ спеки → QC v2")
+    b = sub.add_parser("build", help="pre-checks -> build the whole spec -> QC v2")
     b.add_argument("--spec", required=True)
     b.add_argument("--out", required=True)
     b.add_argument("--allow-qc-fail", action="store_true")
-    b.add_argument("--workdir", help="резюмируемая сборка: повторный вызов доделывает "
-                                     "шаги. ВАЖНО: на новый спот/спеку — новый workdir")
+    b.add_argument("--workdir", help="resumable build: a repeat call finishes remaining "
+                                     "steps. IMPORTANT: use a new workdir per new spot/spec")
+    b.add_argument("--speedup", type=float,
+                   help="v3: override spec['speedup'] (CLI wins over spec.json and config)")
+    b.add_argument("--user-config", help="v3: path to user_config.yaml "
+                                         "(default: ./user_config.yaml in the working folder)")
 
-    q = sub.add_parser("qc", help="QC готового mp4; --spec включает слоевые проверки")
+    q = sub.add_parser("qc", help="QC an existing mp4; --spec enables the layer checks")
     q.add_argument("--in", dest="inp", required=True)
     q.add_argument("--spec")
 
-    pv = sub.add_parser("perceive", help="контактный лист склеек — смотреть глазами перед отправкой")
+    pv = sub.add_parser("perceive", help="contact sheet of every cut — look at it before sending")
     pv.add_argument("--in", dest="inp", required=True)
     pv.add_argument("--spec", required=True)
     pv.add_argument("--out", required=True)
@@ -784,7 +961,7 @@ def main():
             spec = normalize_spec(json.load(f), os.path.dirname(os.path.abspath(args.spec)))
         report, sheet = perceive(args.inp, spec, args.out)
         print("\n".join(report))
-        print("\nЛист: %s — обязательно открой глазами (Read) перед отправкой." % sheet)
+        print("\nSheet: %s — open it with your own eyes (Read) before sending." % sheet)
         sys.exit(0)
 
     if args.cmd == "qc":
@@ -799,19 +976,24 @@ def main():
 
     if args.cmd == "build":
         with open(args.spec) as f:
-            spec = normalize_spec(json.load(f), os.path.dirname(os.path.abspath(args.spec)))
+            raw_spec = json.load(f)
+        cfg = load_user_config(args.user_config)
+        raw_spec = apply_user_config_defaults(raw_spec, cfg)
+        spec = normalize_spec(raw_spec, os.path.dirname(os.path.abspath(args.spec)))
+        if args.speedup is not None:
+            spec["speedup"] = args.speedup
         ok, rep = pre_checks(spec)
         print("\n".join(rep))
         if not ok:
-            print("\n=== PRE-CHECK FAIL — сборка не запущена ===")
+            print("\n=== PRE-CHECK FAIL — build not started ===")
             sys.exit(2)
-        print("\nСборка (полная спека) → %s" % args.out)
+        print("\nBuilding (full spec) -> %s" % args.out)
         build(spec, args.out, workdir=args.workdir)
         ok, report = qc(args.out, spec)
         print("\n".join(report))
         print("\n=== QC %s ===" % ("PASS" if ok else "FAIL"))
         if not ok and not args.allow_qc_fail:
-            print("QC не прошёл — файл собран, но ОТПРАВЛЯТЬ АНЕ НЕЛЬЗЯ.")
+            print("QC failed — the file was built, but it must NOT be sent to a reviewer.")
             sys.exit(2)
         sys.exit(0)
 
