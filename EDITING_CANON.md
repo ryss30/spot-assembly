@@ -50,6 +50,8 @@ B-roll and punch-in zooms are separate layers with exclusion zones. Not linked.
 - Trim the talking-head tail right after the last phrase ends, plus ~0.2s, then
   straight to packshot.
 - B-roll at most 40-50% of runtime; the hook (first 1-3s) stays on the speaker.
+- **The raw source is cleaned BEFORE timing** (v3): repeated phrases keep the LAST
+  repeat, silent pauses and off-camera corrections get cut out.
 
 ## 4. Working order (the approved workflow)
 
