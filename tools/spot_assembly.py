@@ -67,6 +67,16 @@ W, H = 1080, 1920          # canonical 9:16
 FPS = 30
 AR = 48000                 # audio rate
 
+# v3.1 encode ladder (fix: multi-generation quality loss reported by beta
+# tester 2026-07-21). Intermediates are near-lossless so quality is spent
+# only ONCE, in the single final encode. Temp files get bigger, final does not.
+ENC_I = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "10",
+         "-pix_fmt", "yuv420p"]
+ENC_F = ["-c:v", "libx264", "-preset", "medium", "-crf", "17",
+         "-pix_fmt", "yuv420p"]
+AUD_I = ["-c:a", "aac", "-b:a", "320k", "-ar", str(AR), "-ac", "2"]
+AUD_F = ["-c:a", "aac", "-b:a", "192k", "-ar", str(AR), "-ac", "2"]
+
 MUSIC_MIN_DB = -35.0       # a WAV quieter than this is treated as broken/silent
 LAST_SUB_MIN = 2.0         # soft minimum duration for the last caption event
 
@@ -364,14 +374,13 @@ def normalize_base(src, dst, t_end=None):
     p = probe(src)
     cmd = ["ffmpeg", "-y", "-i", src] + (["-t", "%.3f" % t_end] if t_end else []) + ["-vf", vf]
     if p["has_audio"]:
-        cmd += ["-c:a", "aac", "-ar", str(AR), "-ac", "2"]
+        cmd += AUD_I
     else:
         cmd = ["ffmpeg", "-y", "-i", src,
                "-f", "lavfi", "-t", str(max(p["duration"], 0.1)),
                "-i", "anullsrc=r=%d:cl=stereo" % AR,
-               "-vf", vf, "-c:a", "aac", "-shortest"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-            "-pix_fmt", "yuv420p", _part(dst)]
+               "-vf", vf] + AUD_I + ["-shortest"]
+    cmd += ENC_I + [_part(dst)]
     run(cmd)
     return _finish(_part(dst), dst)
 
@@ -397,11 +406,9 @@ def apply_zoom_cuts(base, cuts, dst, tmp):
               "[0:a]atrim=start=%.3f:duration=%.3f,asetpts=PTS-STARTPTS[a]"
               % (s, e - s, vf, s, e - s))
         run(["ffmpeg", "-y", "-i", base, "-filter_complex", fc,
-             "-map", "[v]", "-map", "[a]", "-t", "%.3f" % (e - s),
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-             "-pix_fmt", "yuv420p", "-r", str(FPS),
-             "-video_track_timescale", "90000",
-             "-c:a", "aac", "-ar", str(AR), "-ac", "2", _part(out)])
+             "-map", "[v]", "-map", "[a]", "-t", "%.3f" % (e - s)]
+            + ENC_I + ["-r", str(FPS), "-video_track_timescale", "90000"]
+            + AUD_I + [_part(out)])
         return _finish(_part(out), out)
 
     for c in cuts:
@@ -435,10 +442,9 @@ def make_overlay_segment(base, seg_start, seg_dur, broll, broll_scale_h, dst,
           % (seg_start, seg_dur, bh, W, y_expr, seg_start, seg_dur))
     run(["ffmpeg", "-y", "-i", base, "-i", broll,
          "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-         "-t", "%.3f" % seg_dur,
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-         "-pix_fmt", "yuv420p", "-r", str(FPS), "-video_track_timescale", "90000",
-         "-c:a", "aac", "-ar", str(AR), "-ac", "2", _part(dst)])
+         "-t", "%.3f" % seg_dur]
+        + ENC_I + ["-r", str(FPS), "-video_track_timescale", "90000"]
+        + AUD_I + [_part(dst)])
     return _finish(_part(dst), dst)
 
 
@@ -450,10 +456,9 @@ def make_plain_segment(base, seg_start, seg_dur, dst):
           % (seg_start, seg_dur, seg_start, seg_dur))
     run(["ffmpeg", "-y", "-i", base,
          "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-         "-t", "%.3f" % seg_dur,
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-         "-pix_fmt", "yuv420p", "-r", str(FPS), "-video_track_timescale", "90000",
-         "-c:a", "aac", "-ar", str(AR), "-ac", "2", _part(dst)])
+         "-t", "%.3f" % seg_dur]
+        + ENC_I + ["-r", str(FPS), "-video_track_timescale", "90000"]
+        + AUD_I + [_part(dst)])
     return _finish(_part(dst), dst)
 
 
@@ -467,27 +472,25 @@ def normalize_packshot(spec, dst):
         cmd = ["ffmpeg", "-y", "-loop", "1", "-t", "%.3f" % dur, "-i", path,
                "-f", "lavfi", "-t", "%.3f" % dur, "-i",
                "anullsrc=r=%d:cl=stereo" % AR,
-               "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-               "-pix_fmt", "yuv420p", "-r", str(FPS),
-               "-c:a", "aac", "-ar", str(AR), "-ac", "2", "-shortest", _part(dst)]
+               "-vf", vf] + ENC_I + ["-r", str(FPS)] \
+              + AUD_I + ["-shortest", _part(dst)]
     else:
         p = probe(path)
         if p["has_audio"]:
-            cmd = ["ffmpeg", "-y", "-i", path, "-vf", vf,
-                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                   "-pix_fmt", "yuv420p", "-r", str(FPS),
-                   "-c:a", "aac", "-ar", str(AR), "-ac", "2", _part(dst)]
+            cmd = ["ffmpeg", "-y", "-i", path, "-vf", vf] \
+                  + ENC_I + ["-r", str(FPS)] + AUD_I + [_part(dst)]
         else:
             cmd = ["ffmpeg", "-y", "-i", path,
                    "-f", "lavfi", "-i", "anullsrc=r=%d:cl=stereo" % AR,
-                   "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                   "-pix_fmt", "yuv420p", "-r", str(FPS),
-                   "-c:a", "aac", "-ar", str(AR), "-ac", "2", "-shortest", _part(dst)]
+                   "-vf", vf] + ENC_I + ["-r", str(FPS)] \
+                  + AUD_I + ["-shortest", _part(dst)]
     run(cmd)
     return _finish(_part(dst), dst)
 
 
-def concat_segments(segments, dst):
+def concat_segments(segments, dst, final=False):
+    """final=True -> this concat IS the deliverable (no post/speedup after):
+    use the final encode; otherwise near-lossless intermediate."""
     if _done(dst):
         return dst
     inputs = []
@@ -497,16 +500,16 @@ def concat_segments(segments, dst):
     streams = "".join("[%d:v][%d:a]" % (i, i) for i in range(n))
     fc = "%sconcat=n=%d:v=1:a=1[v][a]" % (streams, n)
     run(["ffmpeg", "-y"] + inputs + [
-        "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-r", str(FPS),
-        "-c:a", "aac", "-ar", str(AR), "-ac", "2",
-        "-movflags", "+faststart", _part(dst)])
+        "-filter_complex", fc, "-map", "[v]", "-map", "[a]"]
+        + (ENC_F if final else ENC_I) + ["-r", str(FPS)]
+        + (AUD_F if final else AUD_I)
+        + ["-movflags", "+faststart", _part(dst)])
     return _finish(_part(dst), dst)
 
 
-def build_base(spec, out_path, tmp):
-    """Stage 1: talking-head (+zoom-cuts) + B-roll overlays + packshot -> base."""
+def build_base(spec, out_path, tmp, final=False):
+    """Stage 1: talking-head (+zoom-cuts) + B-roll overlays + packshot -> base.
+    final=True when nothing (post/speedup) runs after -> use the final encode."""
     th = spec["talking_head"]
     overlays = sorted(spec.get("overlays", []), key=lambda o: float(o["start"]))
     broll_scale_h = float(spec.get("broll_scale_h", 1.0))
@@ -543,14 +546,14 @@ def build_base(spec, out_path, tmp):
 
     if spec.get("packshot"):
         segments.append(normalize_packshot(spec, os.path.join(tmp, "packshot.mp4")))
-    concat_segments(segments, out_path)
+    concat_segments(segments, out_path, final=final)
     return out_path, base_dur
 
 
-def post_process(spec, base_path, main_dur, out_path):
+def post_process(spec, base_path, main_dur, out_path, final=True):
     """Stage 2 (one ffmpeg pass): SFX + music + captions + risk warning.
     main_dur — duration BEFORE the packshot (the risk warning must not run
-    into the packshot)."""
+    into the packshot). final=False when a speedup pass still follows."""
     if _done(out_path):
         return out_path
     total = probe(base_path)["duration"]
@@ -605,11 +608,10 @@ def post_process(spec, base_path, main_dur, out_path):
     fc = vchain + ";" + achain
     run(["ffmpeg", "-y"] + inputs + [
         "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-        "-t", "%.3f" % total,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-r", str(FPS),
-        "-c:a", "aac", "-ar", str(AR), "-ac", "2",
-        "-movflags", "+faststart", _part(out_path)])
+        "-t", "%.3f" % total]
+        + (ENC_F if final else ENC_I) + ["-r", str(FPS)]
+        + (AUD_F if final else AUD_I)
+        + ["-movflags", "+faststart", _part(out_path)])
     return _finish(_part(out_path), out_path)
 
 
@@ -629,11 +631,9 @@ def apply_speedup(src, dst, factor):
              ",".join(["atempo=2.0"] * int(factor // 2) + ["atempo=%.4f" % (factor / (2.0 ** int(factor // 2)))])
     run(["ffmpeg", "-y", "-i", src,
          "-vf", "setpts=PTS/%.4f,fps=%d" % (factor, FPS),
-         "-af", atempo,
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-         "-pix_fmt", "yuv420p", "-r", str(FPS),
-         "-c:a", "aac", "-ar", str(AR), "-ac", "2",
-         "-movflags", "+faststart", _part(dst)])
+         "-af", atempo]
+        + ENC_F + ["-r", str(FPS)] + AUD_F
+        + ["-movflags", "+faststart", _part(dst)])
     return _finish(_part(dst), dst)
 
 
@@ -657,12 +657,13 @@ def build(spec, out_path, workdir=None):
 
         needs_post = bool(spec.get("sfx") or spec.get("music")
                           or spec.get("subtitles") or spec.get("risk_warning"))
+        is_last = speedup == 1.0
         if needs_post:
             base = os.path.join(tmp, "assembled_base.mp4")
-            _, main_dur = build_base(spec, base, tmp)
-            post_process(spec, base, main_dur, final_target)
+            _, main_dur = build_base(spec, base, tmp, final=False)
+            post_process(spec, base, main_dur, final_target, final=is_last)
         else:
-            _, main_dur = build_base(spec, final_target, tmp)
+            _, main_dur = build_base(spec, final_target, tmp, final=is_last)
 
         if speedup != 1.0:
             apply_speedup(final_target, out_path, speedup)

@@ -217,9 +217,9 @@ def apply_cuts(media, cuts, out_path):
     vf = "select='%s',setpts=N/FRAME_RATE/TB" % expr
     af = "aselect='%s',asetpts=N/SR/TB" % expr
     run(["ffmpeg", "-y", "-i", media, "-vf", vf, "-af", af,
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-         "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
-         out_path])
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "10",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k",
+         "-movflags", "+faststart", out_path])
     kept_seconds = sum(b - a for a, b in keep)
     return {"out": out_path, "segments_kept": len(keep),
             "estimated_duration": round(kept_seconds, 3)}
