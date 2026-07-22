@@ -22,6 +22,14 @@ This skill packages a production editing algorithm that survived contact with a 
 reviewer: a professional ad editor rejected 40+ versions until the rules below produced
 approvals in one or two takes. The rules are the point; the tools just enforce them.
 
+## What changed in v3.1 (2026-07-22)
+
+Encode ladder fix after a beta report of soft/degraded finals: every intermediate
+stage (source_clean, normalize, zoom cuts, segments, non-final concat) now encodes
+near-lossless (CRF 10, AAC 320k), and quality is spent exactly once in the single
+final pass (CRF 17, preset medium, AAC 192k). Temp files get larger; the deliverable
+does not. No spec or workflow changes.
+
 ## Read first
 
 Read `EDITING_CANON.md` in this skill before any assembly. It holds the whole playbook:
