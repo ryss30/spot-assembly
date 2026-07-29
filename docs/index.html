@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>spot-assembly — a Claude skill that edits UGC ad spots</title>
+<meta name="description" content="Give Claude a talking-head video and a few B-roll clips. It edits a finished 9:16 ad spot: B-roll placed by meaning, punch-in zooms, captions, music, and a QC gate that refuses to ship a broken cut.">
+<style>
+  :root{
+    --bg:#faf9f7; --card:#ffffff; --text:#1b1b1b; --muted:#6b6b6b;
+    --border:#e6e3de; --accent:#1b1b1b; --code-bg:#f1efeb;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#111113; --card:#18181b; --text:#eeeeee; --muted:#9a9a9a; --border:#2a2a2e; --accent:#eeeeee; --code-bg:#1f1f23; }
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;
+    line-height:1.6;
+  }
+  .wrap{max-width:720px; margin:0 auto; padding:64px 24px 96px;}
+  .eyebrow{font-size:13px; letter-spacing:.04em; color:var(--muted); text-transform:uppercase; margin-bottom:12px;}
+  h1{font-size:34px; line-height:1.25; margin:0 0 16px; font-weight:600;}
+  .sub{font-size:18px; color:var(--muted); margin:0 0 32px; max-width:56ch;}
+  .cta-row{display:flex; gap:12px; flex-wrap:wrap; margin-bottom:56px;}
+  .btn{
+    display:inline-block; padding:11px 20px; border-radius:8px; text-decoration:none;
+    font-size:15px; font-weight:500; border:1px solid var(--border);
+  }
+  .btn-primary{background:var(--accent); color:var(--bg);}
+  .btn-secondary{color:var(--text);}
+  h2{font-size:20px; margin:48px 0 16px; font-weight:600;}
+  p{color:var(--text); margin:0 0 14px;}
+  .steps{list-style:none; margin:0; padding:0; counter-reset:step;}
+  .steps li{
+    counter-increment:step; position:relative; padding-left:40px; margin-bottom:20px;
+  }
+  .steps li::before{
+    content:counter(step); position:absolute; left:0; top:0;
+    width:26px; height:26px; border-radius:50%; border:1px solid var(--border);
+    display:flex; align-items:center; justify-content:center; font-size:13px; color:var(--muted);
+  }
+  .card{
+    background:var(--card); border:1px solid var(--border); border-radius:12px;
+    padding:20px 22px; margin:20px 0;
+  }
+  .check-list{margin:0; padding-left:0; list-style:none;}
+  .check-list li{position:relative; padding-left:28px; margin-bottom:10px;}
+  .check-list li::before{content:"—"; position:absolute; left:0; color:var(--muted);}
+  code, .code-block{
+    background:var(--code-bg); border-radius:6px; font-size:14px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  code{padding:2px 6px;}
+  .code-block{display:block; padding:14px 16px; margin:12px 0; overflow-x:auto; white-space:pre;}
+  .muted{color:var(--muted); font-size:14px;}
+  footer{margin-top:64px; padding-top:24px; border-top:1px solid var(--border); font-size:14px; color:var(--muted);}
+  a{color:inherit;}
+  .before-you-start{border-color:var(--border);}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="eyebrow">A free Claude skill</div>
+  <h1>spot-assembly edits your UGC ad spots</h1>
+  <p class="sub">Give it a talking-head video and a few B-roll clips. It hands back a finished 9:16 ad: B-roll placed by meaning on real speech pauses, punch-in zooms, synced captions, music, and a quality check that refuses to ship a broken cut.</p>
+
+  <div class="cta-row">
+    <a class="btn btn-primary" href="https://github.com/ryss30/spot-assembly/raw/main/spot-assembly.skill">Download the skill</a>
+    <a class="btn btn-secondary" href="https://github.com/ryss30/spot-assembly">View on GitHub</a>
+  </div>
+
+  <h2>Where the rules came from</h2>
+  <p>This isn't a generic auto-editor. The playbook was pulled out of a real ad campaign: a professional editor rejected more than 40 versions before the algorithm behind this skill started earning approvals in one or two takes. Every rule in the canon is a rejection that turned into a spec — where B-roll lands, how long a zoom holds, when a cut is too close to the last one.</p>
+
+  <h2>Who this is for</h2>
+  <p>You make talking-head UGC content (an ad, a testimonial, a product demo) and you already have Claude on your computer, either Cowork or Claude Code. You have a raw take of yourself or a presenter talking to camera, plus a handful of B-roll clips to cut away to. That's the whole input.</p>
+
+  <h2>How it works</h2>
+  <ol class="steps">
+    <li>Drop your talking-head video and B-roll clips into a project folder.</li>
+    <li>Tell Claude "assemble a spot." It installs its own dependencies (ffmpeg, python) if they're missing.</li>
+    <li>It cleans the raw take first — drops repeated phrases and dead pauses — and shows you the cut list before touching anything.</li>
+    <li>It shows you a B-roll-only cut for approval, then adds zooms and captions in a second pass.</li>
+    <li>It runs its own quality check before handing you the final file. If something's missing (captions, music, a broken cut) it won't ship it.</li>
+  </ol>
+
+  <div class="card before-you-start">
+    <strong>Before you install, two quick checks</strong>
+    <ul class="check-list" style="margin-top:12px;">
+      <li>You have paid access to Claude with Cowork, or Claude Code (the skill needs a version of Claude that can read/write files and run a terminal).</li>
+      <li>You have an actual talking-head take plus at least a couple of B-roll clips sitting somewhere. The skill edits existing footage, it doesn't generate a presenter or B-roll for you.</li>
+    </ul>
+    <p class="muted" style="margin-top:12px; margin-bottom:0;">If either is a no for now, bookmark this and come back later, no rush.</p>
+  </div>
+
+  <h2>Install</h2>
+  <p>Download <code>spot-assembly.skill</code> from the repo, hand the file to Claude, and ask it to install the skill. Then put your footage in a folder and say:</p>
+  <div class="code-block">assemble a spot</div>
+  <p class="muted">Dependencies: ffmpeg, python3 with PIL and numpy. Claude installs whatever's missing.</p>
+
+  <h2>What I'm looking for</h2>
+  <p>A handful of people who actually make this kind of content to run it on their own footage and tell me where it breaks. If you try it, I'd genuinely like to hear how long it took you to get a first finished video, and anything that felt off. Reply wherever you found this link, or open an issue on the repo.</p>
+
+  <footer>
+    Free and open source. This skill edits, it doesn't generate the source footage.
+    If you need the upstream pieces too (an AI avatar, app B-roll, ranked ad concepts) that's a separate tool,
+    <a href="https://get.orcool.com">Orcool</a>. Not required to use this skill.
+  </footer>
+
+</div>
+</body>
+</html>
